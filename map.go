@@ -140,8 +140,11 @@ func (m *Map[K, V]) Get(key K) (value V, ok bool) {
 	// inline search
 	for elem := m.metadata.Load().indexElement(h); elem != nil && elem.keyHash <= h; elem = elem.nextPtr.Load() {
 		if elem.key == key {
-			value, ok = *elem.value.Load(), !elem.isDeleted()
-			return
+			if valuePtr := elem.loadValue(); valuePtr != nil {
+				value, ok = *valuePtr, !elem.isDeleted()
+				return
+			}
+			break
 		}
 	}
 	ok = false
@@ -193,9 +196,11 @@ func (m *Map[K, V]) GetOrSet(key K, value V) (actual V, loaded bool) {
 	)
 	// try to get the element if present
 	for elem := existing; elem != nil && elem.keyHash <= h; elem = elem.nextPtr.Load() {
-		if elem.key == key && !elem.isDeleted() {
-			actual, loaded = *elem.value.Load(), true
-			return
+		if elem.key == key {
+			if valuePtr := elem.loadValue(); valuePtr != nil && !elem.isDeleted() {
+				actual, loaded = *valuePtr, true
+				return
+			}
 		}
 	}
 	// Get() failed because element is absent
@@ -232,48 +237,59 @@ func (m *Map[K, V]) GetOrSet(key K, value V) (actual V, loaded bool) {
 // GetOrCompute is similar to GetOrSet but the value to be set is obtained from a constructor
 // the value constructor is called only once
 func (m *Map[K, V]) GetOrCompute(key K, valueFn func() V) (actual V, loaded bool) {
-	var (
-		h        = m.hasher(key)
-		data     = m.metadata.Load()
-		existing = data.indexElement(h)
-	)
-	// try to get the element if present
-	for elem := existing; elem != nil && elem.keyHash <= h; elem = elem.nextPtr.Load() {
-		if elem.key == key && !elem.isDeleted() {
-			actual, loaded = *elem.value.Load(), true
-			return
+	var h = m.hasher(key)
+	for {
+		var (
+			data     = m.metadata.Load()
+			existing = data.indexElement(h)
+		)
+		// try to get the element if present
+		for elem := existing; elem != nil && elem.keyHash <= h; elem = elem.nextPtr.Load() {
+			if elem.key == key {
+				if valuePtr := elem.loadValue(); valuePtr != nil && !elem.isDeleted() {
+					return *valuePtr, true
+				}
+			}
 		}
-	}
-	// Get() failed because element is absent
-	// compute the value from the constructor and store it
-	value := valueFn()
-	actual, loaded = value, false
 
-	var (
-		alloc   *element[K, V]
-		created = false
-		valPtr  = &value
-	)
-	if existing == nil || existing.keyHash > h {
-		existing = m.listHead
-	}
-	if alloc, created = existing.inject(h, key, valPtr); alloc != nil {
-		if created {
-			m.numItems.Add(1)
+		// Insert an in-flight marker before computing so concurrent callers
+		// wait for this invocation instead of running their own constructors.
+		if existing == nil || existing.keyHash > h {
+			existing = m.listHead
 		}
-	} else {
-		for existing = m.listHead; alloc == nil; alloc, created = existing.inject(h, key, valPtr) {
+		alloc, created := existing.injectPending(h, key)
+		if alloc == nil {
+			continue
 		}
-		if created {
-			m.numItems.Add(1)
+		if !created {
+			if valuePtr := alloc.loadValue(); valuePtr != nil && !alloc.isDeleted() {
+				return *valuePtr, true
+			}
+			continue
 		}
-	}
 
-	count := data.addItemToIndex(alloc)
-	if resizeNeeded(uintptr(len(data.index)), count) && m.resizing.CompareAndSwap(notResizing, resizingInProgress) {
-		m.grow(0) // double in size
+		m.numItems.Add(1)
+		count := data.addItemToIndex(alloc)
+		if resizeNeeded(uintptr(len(data.index)), count) && m.resizing.CompareAndSwap(notResizing, resizingInProgress) {
+			m.grow(0) // double in size
+		}
+
+		func() {
+			completed := false
+			defer func() {
+				if !completed {
+					alloc.remove()
+					m.removeItemFromIndex(alloc)
+					close(alloc.ready)
+				}
+			}()
+			actual = valueFn()
+			alloc.value.Store(&actual)
+			close(alloc.ready)
+			completed = true
+		}()
+		return actual, false
 	}
-	return
 }
 
 // GetAndDel deletes the key from the map, returning the previous value if any.
@@ -287,7 +303,9 @@ func (m *Map[K, V]) GetAndDel(key K) (value V, ok bool) {
 	}
 	for ; existing != nil && existing.keyHash <= h; existing = existing.next() {
 		if existing.key == key {
-			value, ok = *existing.value.Load(), !existing.isDeleted()
+			if valuePtr := existing.loadValue(); valuePtr != nil {
+				value, ok = *valuePtr, !existing.isDeleted()
+			}
 			if existing.remove() {
 				m.removeItemFromIndex(existing)
 			}
@@ -309,7 +327,7 @@ func (m *Map[K, V]) CompareAndSwap(key K, oldValue, newValue V) bool {
 		existing = m.listHead
 	}
 	if _, current, _ := existing.search(h, key); current != nil {
-		if oldPtr := current.value.Load(); reflect.DeepEqual(*oldPtr, oldValue) {
+		if oldPtr := current.loadValue(); oldPtr != nil && reflect.DeepEqual(*oldPtr, oldValue) {
 			return current.value.CompareAndSwap(oldPtr, &newValue)
 		}
 	}
@@ -327,7 +345,9 @@ func (m *Map[K, V]) Swap(key K, newValue V) (oldValue V, swapped bool) {
 		existing = m.listHead
 	}
 	if _, current, _ := existing.search(h, key); current != nil {
-		oldValue, swapped = *current.value.Swap(&newValue), true
+		if oldPtr := current.loadValue(); oldPtr != nil {
+			oldValue, swapped = *current.value.Swap(&newValue), true
+		}
 	} else {
 		swapped = false
 	}
@@ -337,7 +357,10 @@ func (m *Map[K, V]) Swap(key K, newValue V) (oldValue V, swapped bool) {
 // ForEach iterates over key-value pairs and executes the lambda provided for each such pair
 // lambda must return `true` to continue iteration and `false` to break iteration
 func (m *Map[K, V]) ForEach(lambda func(K, V) bool) {
-	for item := m.listHead.next(); item != nil && lambda(item.key, *item.value.Load()); item = item.next() {
+	for item := m.listHead.next(); item != nil; item = item.next() {
+		if value := item.loadValue(); value != nil && !lambda(item.key, *value) {
+			return
+		}
 	}
 }
 
@@ -386,7 +409,9 @@ func (m *Map[K, V]) Fillrate() uintptr {
 func (m *Map[K, V]) MarshalJSON() ([]byte, error) {
 	gomap := make(map[K]V)
 	for i := m.listHead.next(); i != nil; i = i.next() {
-		gomap[i.key] = *i.value.Load()
+		if value := i.loadValue(); value != nil {
+			gomap[i.key] = *value
+		}
 	}
 	return json.Marshal(gomap)
 }

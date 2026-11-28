@@ -208,6 +208,246 @@ func TestGetOrSet(t *testing.T) {
 	}
 }
 
+func TestGetOrComputeConcurrent(t *testing.T) {
+	const (
+		key         = 7
+		expected    = 42
+		goroutines  = 64
+		waitTimeout = time.Second
+	)
+
+	m := New[int, int]()
+	start := make(chan struct{})
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	results := make(chan int, goroutines)
+	loadedResults := make(chan bool, goroutines)
+	var calls int32
+	var wg sync.WaitGroup
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			value, loaded := m.GetOrCompute(key, func() int {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					started <- struct{}{}
+				}
+				<-release
+				return expected
+			})
+			results <- value
+			loadedResults <- loaded
+		}()
+	}
+
+	close(start)
+	select {
+	case <-started:
+	case <-time.After(waitTimeout):
+		t.Fatal("value constructor did not start")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(results)
+	close(loadedResults)
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("value constructor called %d times, want 1", got)
+	}
+	var loadedCount int
+	for loaded := range loadedResults {
+		if loaded {
+			loadedCount++
+		}
+	}
+	if loadedCount != goroutines-1 {
+		t.Errorf("got %d loaded results, want %d", loadedCount, goroutines-1)
+	}
+	for value := range results {
+		if value != expected {
+			t.Errorf("got value %d, want %d", value, expected)
+		}
+	}
+}
+
+func TestGetWaitsForInFlightCompute(t *testing.T) {
+	const (
+		key      = 1
+		expected = 99
+	)
+
+	m := New[int, int]()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ownerResult := make(chan int)
+	getResult := make(chan int)
+	getLoaded := make(chan bool)
+	var waiterCalls int32
+
+	go func() {
+		value, _ := m.GetOrCompute(key, func() int {
+			close(started)
+			<-release
+			return expected
+		})
+		ownerResult <- value
+	}()
+
+	<-started
+	go func() {
+		value, loaded := m.GetOrCompute(key, func() int {
+			atomic.AddInt32(&waiterCalls, 1)
+			return -1
+		})
+		getResult <- value
+		getLoaded <- loaded
+	}()
+	go func() {
+		value, _ := m.Get(key)
+		getResult <- value
+		getLoaded <- true
+	}()
+
+	select {
+	case value := <-getResult:
+		close(release)
+		t.Fatalf("GetOrCompute or Get returned %d before the value was ready", value)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	if value := <-ownerResult; value != expected {
+		t.Errorf("constructor returned %d, want %d", value, expected)
+	}
+	for i := 0; i < 2; i++ {
+		if value := <-getResult; value != expected {
+			t.Errorf("waiter returned %d, want %d", value, expected)
+		}
+		if loaded := <-getLoaded; !loaded {
+			t.Error("waiter should have loaded the computed value")
+		}
+	}
+	if got := atomic.LoadInt32(&waiterCalls); got != 0 {
+		t.Errorf("waiter constructor called %d times, want 0", got)
+	}
+}
+
+func TestGetOrComputeDoesNotBlockOtherKeys(t *testing.T) {
+	const (
+		key         = 1
+		waitTimeout = time.Second
+	)
+
+	m := New[int, int](2)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ownerDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCompute := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	defer releaseCompute()
+
+	go func() {
+		m.GetOrCompute(key, func() int {
+			close(started)
+			<-release
+			return 1
+		})
+		close(ownerDone)
+	}()
+	<-started
+
+	growDone := make(chan struct{})
+	go func() {
+		m.Grow(1024)
+		close(growDone)
+	}()
+	select {
+	case <-growDone:
+	case <-time.After(waitTimeout):
+		t.Fatal("Grow was blocked by an in-flight compute")
+	}
+
+	writesDone := make(chan struct{})
+	go func() {
+		for i := 100; i < 1000; i++ {
+			m.Set(i, i)
+		}
+		close(writesDone)
+	}()
+	select {
+	case <-writesDone:
+	case <-time.After(waitTimeout):
+		t.Fatal("writes to other keys were blocked by an in-flight compute")
+	}
+
+	if value, ok := m.Get(500); !ok || value != 500 {
+		t.Errorf("Get(500) = %d, %v; want 500, true", value, ok)
+	}
+
+	releaseCompute()
+	select {
+	case <-ownerDone:
+	case <-time.After(waitTimeout):
+		t.Fatal("in-flight compute did not finish")
+	}
+}
+
+func TestGetOrComputeDifferentKeysConcurrent(t *testing.T) {
+	const waitTimeout = time.Second
+
+	m := New[int, int]()
+	started := make(chan int, 2)
+	release := make(chan struct{})
+	results := make(chan int, 2)
+	var releaseOnce sync.Once
+	releaseComputes := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	defer releaseComputes()
+
+	var wg sync.WaitGroup
+	for _, key := range []int{1, 2} {
+		key := key
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			value, _ := m.GetOrCompute(key, func() int {
+				started <- key
+				<-release
+				return key
+			})
+			results <- value
+		}()
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(waitTimeout):
+			t.Fatal("constructors for different keys were serialized")
+		}
+	}
+
+	releaseComputes()
+	wg.Wait()
+	close(results)
+	for value := range results {
+		if value != 1 && value != 2 {
+			t.Errorf("got unexpected value %d", value)
+		}
+	}
+}
+
 func TestForEach(t *testing.T) {
 	m := New[int, *Animal]()
 

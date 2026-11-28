@@ -8,7 +8,8 @@ import "iter"
 func (m *Map[K, V]) Iterator() iter.Seq2[K, V] {
 	return func(yield func(key K, value V) bool) {
 		for item := m.listHead.next(); item != nil; item = item.next() {
-			if !yield(item.key, *item.value.Load()) {
+			value := item.loadValue()
+			if value == nil || !yield(item.key, *value) {
 				return
 			}
 		}

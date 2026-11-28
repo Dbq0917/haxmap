@@ -26,6 +26,7 @@ type element[K hashable, V any] struct {
 	// The next element in the list. If this pointer has the marked flag set it means THIS element, not the next one, is deleted.
 	nextPtr atomicPointer[element[K, V]]
 	value   atomicPointer[V]
+	ready   chan struct{}
 	deleted uint32
 }
 
@@ -61,6 +62,9 @@ func (self *element[K, V]) inject(c uintptr, key K, value *V) (*element[K, V], b
 		left, curr, right = self.search(c, key)
 	)
 	if curr != nil {
+		if curr.loadValue() == nil {
+			return nil, false
+		}
 		curr.value.Store(value)
 		return curr, false
 	}
@@ -72,6 +76,39 @@ func (self *element[K, V]) inject(c uintptr, key K, value *V) (*element[K, V], b
 		}
 	}
 	return nil, false
+}
+
+// injectPending inserts an empty element only when the key is absent.
+// The empty element acts as an in-flight marker until its ready channel is closed.
+func (self *element[K, V]) injectPending(c uintptr, key K) (*element[K, V], bool) {
+	var (
+		alloc             *element[K, V]
+		left, curr, right = self.search(c, key)
+	)
+	if curr != nil {
+		return curr, false
+	}
+	if left != nil {
+		alloc = &element[K, V]{keyHash: c, key: key, ready: make(chan struct{})}
+		if left.addBefore(alloc, right) {
+			return alloc, true
+		}
+	}
+	return nil, false
+}
+
+// loadValue waits for an in-flight element to be resolved and returns its value.
+// A nil result means that the in-flight operation failed and the element was removed.
+func (self *element[K, V]) loadValue() *V {
+	value := self.value.Load()
+	if value != nil {
+		return value
+	}
+	if self.ready != nil {
+		<-self.ready
+		value = self.value.Load()
+	}
+	return value
 }
 
 // search for an element in the list and return left_element, searched_element and right_element respectively
